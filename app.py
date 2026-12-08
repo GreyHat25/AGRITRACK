@@ -1,12 +1,13 @@
+import base64
 import hashlib
 import io
 import zipfile
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 import streamlit as st
-from inference import NAMES, load_models, reconstruct, tile_seed, to_rgb
+from inference import NAMES, build_label, load_models, model_hashes, reconstruct, tile_seed, to_rgb
 
 ROOT = Path(__file__).resolve().parent
 st.set_page_config(page_title="Fieldscope | Photo studio", page_icon="🌿", layout="wide")
@@ -17,20 +18,8 @@ h1,h2,h3{font-family:system-ui!important;letter-spacing:-.04em}
 [data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:16px}
 button[kind="primary"]{background:#246442;border-color:#246442}
 </style>""",unsafe_allow_html=True)
-st.caption("FIELDSCOPE  /  AGRICULTURAL IMAGING")
-st.title("Photo enlargement studio")
-st.write("Upload a plant photo to compare three estimates of how it would look at a higher resolution.")
-st.caption("How it works: upload a photo, press Generate, then compare the SRGAN, SR3 and SwinIR results with a standard resize. PNG, JPG and WebP are supported; small or low-resolution photos work best.")
-studio, scores = st.tabs(["Photo studio", "Model results"])
-with scores:
-    st.subheader("Results on 79 held-out crop pairs")
-    st.table([dict(Model=n,PSNR=p,SSIM=s,LPIPS=l) for n,p,s,l in [
-        ("SRGAN",22.1228,.6276,.2527),("SR3",20.0928,.4252,.4280),
-        ("SwinIR",23.1242,.6950,.2857),("Bicubic",21.4282,.5703,.5206)]])
-    st.caption("Higher PSNR and SSIM indicate closer pixel and structure matches. Lower LPIPS indicates a closer perceptual match.")
 DESCRIPTIONS={"SRGAN":"Adversarial model: crisp texture, may add detail that was not there","SR3":"Diffusion model: builds the image step by step, can look noisy","SwinIR":"Transformer model: usually the closest match to the original"}
-@st.cache_resource
-def models():
+def restore_model_files():
     # Restore missing deployment assets from the group's existing package.
     archive = ROOT/"Fieldscope_Streamlit.zip"
     if archive.is_file():
@@ -41,8 +30,87 @@ def models():
                     if not dest.exists():
                         dest.parent.mkdir(exist_ok=True)
                         dest.write_bytes(z.read(item))
+
+@st.cache_resource
+def models():
+    restore_model_files()
     return load_models()
 
+def active_model_hashes():
+    """sha256 of the weight files load_models() reads (cached per app run)."""
+    restore_model_files()
+    return model_hashes()
+
+COLORS = {"current": "#1e7a3c", "outdated": "#b45309", "unknown": "#b45309"}
+
+def version_html(name, digest):
+    text, detail, state = build_label(name, digest)
+    return (f'<span style="color:{COLORS[state]};font-weight:600">{text}</span>'
+            f' <span style="color:#6b7280">· build {digest[:8]}</span>')
+
+LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+
+def _highpass(gray):
+    k = 5
+    p = np.pad(gray, k // 2, mode="edge")
+    ii = np.pad(p, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    mean = (ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]) / (k * k)
+    return gray - mean
+
+def _window_mean(a, k):
+    ii = np.pad(a, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    return (ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]) / (k * k)
+
+def detail_crop(outputs, side):
+    """Top-left of the side x side window (output pixels) where the model outputs differ most in fine detail."""
+    grays = [np.asarray(o.convert("RGB"), dtype=np.float32) @ LUMA / 255 for o in outputs]
+    hp = np.stack([_highpass(g) for g in grays])
+    disagreement = hp.var(axis=0)
+    detail = (hp ** 2).mean(axis=0)
+    score = _window_mean(disagreement + 0.25 * detail, side)
+    step = max(1, side // 8)
+    ys = sorted(set(range(0, score.shape[0], step)) | {score.shape[0] - 1})
+    xs = sorted(set(range(0, score.shape[1], step)) | {score.shape[1] - 1})
+    _, x, y = max((score[y, x], x, y) for y in ys for x in xs)
+    return int(x), int(y)
+
+def pixel_image(column, photo, caption):
+    buf = io.BytesIO()
+    photo.save(buf, "PNG")
+    data = base64.b64encode(buf.getvalue()).decode()
+    column.markdown(
+        f'<img src="data:image/png;base64,{data}" style="width:100%;image-rendering:pixelated;image-rendering:crisp-edges;border-radius:6px">'
+        f'<div style="font-size:.85rem;margin:.25rem 0 .5rem">{caption}</div>',
+        unsafe_allow_html=True)
+
+st.caption("FIELDSCOPE  /  AGRICULTURAL IMAGING")
+st.title("Photo enlargement studio")
+st.write("Upload a plant photo to compare three estimates of how it would look at a higher resolution.")
+st.caption("How it works: upload a photo, press Generate, then compare the SRGAN, SR3 and SwinIR results with a standard resize. PNG, JPG and WebP are supported; small or low-resolution photos work best.")
+model_status = st.container()
+def show_model_status():
+    """Status line near the top; called last so it reflects models loaded during this run."""
+    try:
+        hashes = active_model_hashes()
+        states = [build_label(n, hashes[n])[2] for n in NAMES]
+        parts = " &nbsp;·&nbsp; ".join(f"<b>{n}</b> {version_html(n, hashes[n])}" for n in NAMES)
+        with model_status:
+            st.markdown(f'<div style="font-size:.9rem;padding:.4rem .75rem;border:1px solid #d9e2d6;border-radius:8px;background:white;margin-bottom:.5rem">'
+                        f'Model versions: {parts}</div>', unsafe_allow_html=True)
+            if any(state != "current" for state in states):
+                st.warning("One or more models are not the latest fine-tuned build (v2). If this is the deployed app, reboot it or check that the latest package is deployed.")
+    except (OSError, ValueError, KeyError):
+        model_status.caption("Model versions: could not read the model files.")
+
+
+
+studio, scores = st.tabs(["Photo studio", "Model results"])
+with scores:
+    st.subheader("Results on 79 held-out crop pairs")
+    st.table([dict(Model=n,PSNR=p,SSIM=s,LPIPS=l) for n,p,s,l in [
+        ("SRGAN",22.1228,.6276,.2527),("SR3",20.0928,.4252,.4280),
+        ("SwinIR",23.1242,.6950,.2857),("Bicubic",21.4282,.5703,.5206)]])
+    st.caption("Higher PSNR and SSIM indicate closer pixel and structure matches. Lower LPIPS indicates a closer perceptual match.")
 def enlarge(im, bar):
     w,h=im.size
     if im.size==(64,64):
@@ -76,10 +144,12 @@ with studio:
         with Image.open(io.BytesIO(raw)) as opened:
             if opened.width*opened.height>32000000:
                 st.warning("Please export a copy under 32 megapixels for this hosted demo.")
+                show_model_status()
                 st.stop()
             im=to_rgb(ImageOps.exif_transpose(opened))
     except (OSError,UnidentifiedImageError,Image.DecompressionBombError):
         st.error("This image could not be decoded. Try a JPEG or PNG copy.")
+        show_model_status()
         st.stop()
     if upload and min(im.size) >= 256 and st.checkbox("Test against the original photo (synthetic clean-downscale test)"):
         st.info("Synthetic test: the input is a clean bicubic 64 × 64 shrink of a sharp region, the same way the training images were made. It does not reflect real blurry, noisy or compressed photos, so results here look better than on real uploads.")
@@ -112,6 +182,7 @@ with studio:
                 if st.checkbox("Locate errors"):
                     for col, title, err in zip(st.columns(2), ["Bicubic error", name+" error"], [ea, eb]):
                         col.image(np.clip(err*4,0,255).astype("uint8"), caption=title+" · brighter means larger error (4× display gain)", width=256)
+        show_model_status()
         st.stop()
     if not upload:
         st.info("You are looking at the project sample. Upload your own photo above to try it.")
@@ -146,24 +217,46 @@ with studio:
             bar.empty()
     result=st.session_state.get("result")
     if result and result[0]==key:
-        st.subheader("Inspect a detail")
-        st.caption("Compare the same region of the working input at the same magnification. Bicubic is the standard resize baseline.")
-        model = st.selectbox("Model to inspect", ["SwinIR", "SRGAN", "SR3"])
-        side = min(40, work.width, work.height)
-        def offset(label, length):
-            return st.slider(label, 0, length-side, (length-side)//2) if length > side else 0
-        x = offset("Horizontal position", work.width)
-        y = offset("Vertical position", work.height)
-        box = (4*x, 4*y, 4*(x+side), 4*(y+side))
+        outputs = {}
+        for n in NAMES:
+            with Image.open(io.BytesIO(result[1][n])) as opened:
+                outputs[n] = opened.convert("RGB")
         baseline = work.resize((4*work.width, 4*work.height), Image.Resampling.BICUBIC)
-        with Image.open(io.BytesIO(result[1][model])) as output:
-            for column, title, photo in zip(st.columns(2), ["Standard resize (bicubic)", model], [baseline, output]):
-                column.image(photo.crop(box).resize((320,320), Image.Resampling.NEAREST), caption=title, width=320)
+        out_w, out_h = baseline.size
+        side = min(64, out_w, out_h)
+        auto_x, auto_y = detail_crop([outputs[n] for n in NAMES], side)
+        st.subheader("Close-up comparison")
+        st.caption("The same small area from each output, magnified with nearest-neighbor so every pixel stays sharp. "
+                   "It starts on the area where the three models differ most in fine detail; use the sliders to move it. "
+                   "Bicubic is the standard resize baseline.")
+        token = hashlib.sha256(key[0] + repr(key[1]).encode()).hexdigest()[:12]
+        def offset(column, label, length, default):
+            return column.slider(label, 0, length - side, default, key=f"{label}-{token}") if length > side else 0
+        cx, cy = st.columns(2)
+        x = offset(cx, "Close-up horizontal position", out_w, auto_x)
+        y = offset(cy, "Close-up vertical position", out_h, auto_y)
+        crop_box = (x, y, x + side, y + side)
+        zoom = max(1, 320 // side)
+        shown_hashes = active_model_hashes()
+        columns = st.columns(4)
+        for column, title in zip(columns, ["Bicubic", *NAMES]):
+            photo = baseline if title == "Bicubic" else outputs[title]
+            close = photo.crop(crop_box).resize((side * zoom, side * zoom), Image.Resampling.NEAREST)
+            caption = f"<b>{title}</b>"
+            if title != "Bicubic":
+                caption += f"<br>{version_html(title, shown_hashes[title])}"
+            pixel_image(column, close, caption)
+        st.caption(f"Close-up area: {side} × {side} output pixels at ({x}, {y}), shown at {zoom}× · outlined in yellow on the full images below.")
         st.subheader("Full images")
         for col,n in zip(st.columns(3),NAMES):
             with col.container(border=True):
                 st.subheader(n)
+                st.markdown(version_html(n, shown_hashes[n]), unsafe_allow_html=True)
                 st.caption(f"{DESCRIPTIONS[n]} · {work.width*4} × {work.height*4} pixels")
-                st.image(result[1][n],width=320)
+                marked = outputs[n].copy()
+                ImageDraw.Draw(marked).rectangle((x, y, x + side - 1, y + side - 1), outline=(255, 214, 0), width=max(2, out_w // 128))
+                st.image(marked, width=320)
                 st.download_button("Download PNG",result[1][n],file_name=n+"-4x.png",mime="image/png",key=n)
     st.caption("The models estimate missing texture from agricultural training examples. Very small or blurred features may look plausible while differing from the original.")
+
+show_model_status()
